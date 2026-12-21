@@ -108,7 +108,10 @@ function deepWashout(symbol: string, seq: number): boolean {
 // Turn planned buys into orders, clamped by the per-name weight cap and
 // by the paper cash on hand, keeping the blended entry price current
 // for the exit rules.
-function dispatchBuys(state: BarsState, buys: PlannedBuy[]): OrderInput[] {
+function dispatchBuys(
+  state: BarsState,
+  buys: PlannedBuy[],
+): OrderInput[] {
   const floor = BigInt(state.hello.fees.min_notional_quote_units);
   let cash = state.cash;
   const orders: OrderInput[] = [];
@@ -133,8 +136,11 @@ function dispatchBuys(state: BarsState, buys: PlannedBuy[]): OrderInput[] {
     const prior = avgEntry.get(buy.symbol);
     if (held && meta && prior !== undefined) {
       const oldQty = Number(held.qty) / 10 ** meta.qty_scale;
-      const newQty = Number(notional) / 10 ** state.hello.capital.quote_scale / px;
-      avgEntry.set(buy.symbol, (prior * oldQty + px * newQty) / (oldQty + newQty));
+      const quoteScale = state.hello.capital.quote_scale;
+      const newQty = Number(notional) / 10 ** quoteScale / px;
+      const blended =
+        (prior * oldQty + px * newQty) / (oldQty + newQty);
+      avgEntry.set(buy.symbol, blended);
     } else {
       avgEntry.set(buy.symbol, px);
       entryScore.set(buy.symbol, buy.score);
@@ -145,6 +151,7 @@ function dispatchBuys(state: BarsState, buys: PlannedBuy[]): OrderInput[] {
   return orders;
 }
 
+// Drop every per-entry record once a position is sold.
 function forgetEntry(symbol: string): void {
   avgEntry.delete(symbol);
   entryScore.delete(symbol);
@@ -399,25 +406,40 @@ await runBars({
     if (rel < LOOKBACK_BARS) return [];
     if ((rel - LOOKBACK_BARS) % REBAL_EVERY !== 0) return [];
 
-    // Rank the universe by short dip, nudged by range position.
+    // Rank all seven by short dip, nudged by range position so a
+    // close near the bar low ranks slightly ahead of a weak close.
     const ranked: { symbol: string; score: number }[] = [];
     for (const meta of state.hello.symbols) {
       const move = trailingMove(meta.symbol, state.seq);
       const loc = rangePosition.get(meta.symbol);
-      if (move === null || loc === null || loc === undefined) continue;
-      ranked.push({ symbol: meta.symbol, score: move + RANGE_NUDGE * loc });
+      if (move === null || loc === null || loc === undefined) {
+        continue;
+      }
+      ranked.push({
+        symbol: meta.symbol,
+        score: move + RANGE_NUDGE * loc,
+      });
     }
-    ranked.sort((a, b) => a.score - b.score || (a.symbol < b.symbol ? -1 : a.symbol > b.symbol ? 1 : 0));
+    ranked.sort(
+      (a, b) =>
+        a.score - b.score ||
+        (a.symbol < b.symbol ? -1 : a.symbol > b.symbol ? 1 : 0),
+    );
 
     const caps = state.hello.caps;
-    const slots = Math.min(BASKET_CAP, caps.max_open_positions, caps.max_orders_per_bar);
+    const slots = Math.min(
+      BASKET_CAP,
+      caps.max_open_positions,
+      caps.max_orders_per_bar,
+    );
     const want = ranked
       .slice(0, slots)
       .filter(
         (c) =>
           c.score < -DIP_FLOOR &&
           deepWashout(c.symbol, state.seq) &&
-          (restUntil.get(c.symbol) ?? Number.NEGATIVE_INFINITY) <= state.seq,
+          (restUntil.get(c.symbol) ?? Number.NEGATIVE_INFINITY) <=
+            state.seq,
       );
     const keep = new Set(want.map((c) => c.symbol));
 
