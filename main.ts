@@ -449,33 +449,59 @@ await runBars({
       !basketRefreshed && rel >= 60 && fillCount < 8 && state.positions.size > 0;
     if (forceRotate) basketRefreshed = true;
 
+    // Rotation sells: names leaving the basket after the minimum
+    // hold, or everything when the stale-basket refresh fires.
     const sells: OrderInput[] = [];
     for (const [symbol, held] of state.positions) {
       const heldBars = state.seq - (entryBar.get(symbol) ?? state.seq);
-      if (forceRotate || (!keep.has(symbol) && heldBars >= HOLD_FLOOR)) {
-        sells.push({ side: 'sell', symbol, qty: held.qty, max_slippage_bps: SLIP_TOLERANCE });
+      const rotating = !keep.has(symbol) && heldBars >= HOLD_FLOOR;
+      if (forceRotate || rotating) {
+        sells.push({
+          side: 'sell',
+          symbol,
+          qty: held.qty,
+          max_slippage_bps: SLIP_TOLERANCE,
+        });
         forgetEntry(symbol);
       }
     }
 
+    // Equal slices for the wanted names, capped by weight room;
+    // names already held are only topped up past a small floor.
     const buys: PlannedBuy[] = [];
     if (want.length > 0) {
       const byCount = state.equity / BigInt(want.length);
-      const byWeight = (BigInt(caps.max_weight_bps) * state.equity) / BPS;
+      const byWeight =
+        (BigInt(caps.max_weight_bps) * state.equity) / BPS;
       const slice = byCount < byWeight ? byCount : byWeight;
-      const topUpFloor = (state.equity * BigInt(Math.round(TOPUP_FLOOR * 10000))) / BPS;
+      const topUpFloor =
+        (state.equity * BigInt(Math.round(TOPUP_FLOOR * 10000))) / BPS;
       for (const candidate of want) {
         const held = state.positions.get(candidate.symbol);
         if (!held || forceRotate) {
-          buys.push({ symbol: candidate.symbol, notional: slice, probe: false, score: candidate.score });
+          buys.push({
+            symbol: candidate.symbol,
+            notional: slice,
+            probe: false,
+            score: candidate.score,
+          });
         } else {
-          const short = slice - state.value(candidate.symbol, held.qty);
+          const short =
+            slice - state.value(candidate.symbol, held.qty);
           if (short > topUpFloor) {
-            buys.push({ symbol: candidate.symbol, notional: short, probe: false, score: candidate.score });
+            buys.push({
+              symbol: candidate.symbol,
+              notional: short,
+              probe: false,
+              score: candidate.score,
+            });
           }
         }
       }
-    } else if (ranked.length > 0 && !state.positions.has(ranked[0].symbol)) {
+    } else if (
+      ranked.length > 0 &&
+      !state.positions.has(ranked[0].symbol)
+    ) {
       // Nothing qualifies: keep a token probe in the weakest name
       // rather than sitting completely idle in paper cash.
       buys.push({
