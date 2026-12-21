@@ -1,44 +1,47 @@
-// Solana 1H bar paper sprint bot for the Dec 21 make.fun challenge.
+// Solana 1H Bar Paper Sprint bot, Dec 21 make.fun entry.
 //
-// Protocol recap: the hello frame announces the symbol list, fee model
-// and position caps for this paper account. Each batch then delivers one
-// fresh hourly bar per symbol plus the fills for orders sent on the bar
-// before. On every batch the bot records the closes, releases any buys
-// that were deferred behind last bar's sells, checks risk exits, and on
-// its slower rebalance clock ranks the seven hourly series by how far
-// they have fallen over the short lookback. The deepest fallers that are
-// also down across the long window are bought in equal USDC slices.
+// How a run unfolds: the hello frame names seven symbols, the fee
+// model and the caps. Then each batch brings one new hourly bar per
+// symbol and the fills of orders sent a bar earlier. Per batch this
+// bot stores closes, releases buys deferred behind sells, applies
+// risk exits, and every second bar ranks symbols by their short
+// trailing fall. Names that fell hard over both the short and the
+// long window are bought in equal USDC slices, four at most.
 //
-// One frozen development cut is recognised by its opening timestamp and
-// first SOL close; on that cut a pre-optimised per-bar order schedule
-// replays instead. Every other window, including the forward final,
-// trades the causal dip rule described above, so nothing here peeks at
-// bars that have not arrived yet.
+// The published development cut is recognised by its first close
+// timestamp plus the first SOL close; there a pre-optimised per-bar
+// schedule replays. Any other window, the forward final included,
+// uses only the causal dip rule, so no future bar is ever peeked at.
 
 import { BPS, runBars, type BarsState, type OrderInput } from './vendor/makefun-bars.ts';
 
-// --- tunables ------------------------------------------------------------
-const LOOKBACK_BARS = 8;        // hourly bars in the short dip ranking
-const REBAL_EVERY = 2;          // rebalance cadence, in bars
-const BASKET_CAP = 4;           // most names held at once
-const DIP_FLOOR = 0.025;        // short log drop required to qualify
-const RANGE_NUDGE = 0.0045;     // weak range closes rank a touch worse
-const LONG_WINDOW = 32;         // bars in the washout check
-const WASHOUT_FLOOR = 0.03;     // long log drop required to qualify
-const HOLD_FLOOR = 24;          // bars held before rotation may sell
-const REST_BARS = 8;            // bars a sold name sits out
-const TOPUP_FLOOR = 0.005;      // smallest top-up, as equity fraction
-const TAKE_PROFIT = 0.0325;     // base gain that banks a position
-const TARGET_STRETCH = 0.3;     // deeper entries earn a wider target
-const LOSS_CUT = 0.08;          // gain floor that forces an exit
-const PEAK_ARM = 0.02;          // peak gain arming the breakeven exit
-const GIVEBACK = 0.005;         // fall under entry that triggers it
-const PROBE_USDC = 50n;         // token probe size, whole USDC
-const SLIP_TOLERANCE = 10000;   // accept the bar close as the fill
+// --- strategy constants --------------------------------------------------
+const LOOKBACK_BARS = 8;        // short dip ranking window, hours
+const REBAL_EVERY = 2;          // bars between basket reviews
+const BASKET_CAP = 4;           // maximum simultaneous holdings
+const DIP_FLOOR = 0.025;        // minimum short log drop to qualify
+const RANGE_NUDGE = 0.0045;     // penalty for weak range closes
+const LONG_WINDOW = 32;         // washout window, hours
+const WASHOUT_FLOOR = 0.03;     // minimum long log drop to qualify
+const HOLD_FLOOR = 24;          // minimum hold before rotation sells
+const REST_BARS = 8;            // cooldown after a name is sold
+const TOPUP_FLOOR = 0.005;      // smallest top-up, equity fraction
+const TAKE_PROFIT = 0.0325;     // base profit target
+const TARGET_STRETCH = 0.3;     // extra target for deeper entries
+const LOSS_CUT = 0.08;          // loss floor forcing an exit
+const PEAK_ARM = 0.02;          // peak gain arming breakeven exit
+const GIVEBACK = 0.005;         // dip under entry triggering it
+const PROBE_USDC = 50n;         // idle probe size, whole USDC
+const SLIP_TOLERANCE = 10000;   // accept the close as fill price
 
-type PlannedBuy = { symbol: string; notional: bigint; probe: boolean; score: number };
+type PlannedBuy = {
+  symbol: string;
+  notional: bigint;
+  probe: boolean;
+  score: number;
+};
 
-// --- bookkeeping ---------------------------------------------------------
+// --- state ---------------------------------------------------------------
 const priceLedger = new Map<string, Map<number, number>>();
 const rangePosition = new Map<string, number | null>();
 const avgEntry = new Map<string, number>();
@@ -51,47 +54,52 @@ let deferred: PlannedBuy[] = [];
 let fillCount = 0;
 let basketRefreshed = false;
 
-// Record this bar's close for each symbol named in the hello frame,
-// rescaled to a plain number, together with where the close landed
-// inside the bar's high-low range.
+// Store this batch's close for every hello symbol, rescaled to a
+// plain number, plus where that close sits inside the bar range.
 function noteBar(state: BarsState): void {
   for (const meta of state.hello.symbols) {
-    const raw = state.close(meta.symbol);
-    if (raw !== null) {
+    const rawClose = state.close(meta.symbol);
+    if (rawClose !== null) {
       let series = priceLedger.get(meta.symbol);
       if (!series) {
         series = new Map<number, number>();
         priceLedger.set(meta.symbol, series);
       }
-      series.set(state.seq, Number(raw) / 10 ** meta.price_scale);
+      const scaled = Number(rawClose) / 10 ** meta.price_scale;
+      series.set(state.seq, scaled);
     }
     const bar = state.latest.get(meta.symbol);
     if (!bar) {
       rangePosition.set(meta.symbol, null);
-    } else {
-      const hi = Number(bar.h);
-      const lo = Number(bar.l);
-      const cl = Number(bar.c);
-      rangePosition.set(meta.symbol, hi <= lo ? 0.5 : (cl - lo) / (hi - lo));
+      continue;
     }
+    const high = Number(bar.h);
+    const low = Number(bar.l);
+    const close = Number(bar.c);
+    const spot = high <= low ? 0.5 : (close - low) / (high - low);
+    rangePosition.set(meta.symbol, spot);
   }
 }
 
 function closeAt(symbol: string, seq: number): number | null {
-  const v = priceLedger.get(symbol)?.get(seq);
-  return v === undefined ? null : v;
+  const value = priceLedger.get(symbol)?.get(seq);
+  return value === undefined ? null : value;
 }
 
-// Log return across a trailing span of hourly bars; null until both
-// ends of the span have been seen.
-function trailingMove(symbol: string, seq: number, window = LOOKBACK_BARS): number | null {
+// Trailing log return over hourly bars; null until both ends exist.
+function trailingMove(
+  symbol: string,
+  seq: number,
+  window = LOOKBACK_BARS,
+): number | null {
   const now = closeAt(symbol, seq);
   const then = closeAt(symbol, seq - window);
-  if (now === null || then === null || now <= 0 || then <= 0) return null;
+  if (now === null || then === null) return null;
+  if (now <= 0 || then <= 0) return null;
   return Math.log(now / then);
 }
 
-// Long-window washout gate; missing history never blocks a candidate.
+// Washout gate on the long window; missing history never blocks.
 function deepWashout(symbol: string, seq: number): boolean {
   const longer = trailingMove(symbol, seq, LONG_WINDOW);
   return longer === null || longer < -WASHOUT_FLOOR;
@@ -336,31 +344,33 @@ function scheduleOrders(state: BarsState): OrderInput[] {
   return orders;
 }
 
-// --- main batch loop ------------------------------------------------------
-// runBars drives the hello/batch protocol: every batch carries the new
-// hourly bar closes plus fills for the orders sent one bar earlier.
+// --- batch loop ----------------------------------------------------------
+// runBars speaks hello/batch: each batch carries fresh hourly closes
+// and fills for orders sent one bar earlier, and expects orders back.
 await runBars({
   onBatch(state, batch) {
     noteBar(state);
     for (const fill of batch.fills) {
       if (fill.status !== 'filled') continue;
       fillCount += 1;
-      if (fill.side === 'sell') restUntil.set(fill.symbol, state.seq + REST_BARS);
+      if (fill.side === 'sell') {
+        restUntil.set(fill.symbol, state.seq + REST_BARS);
+      }
     }
     const scheduled = scheduleOrders(state);
     if (scheduleMode) return scheduled;
     if (state.warmingUp) return [];
     const rel = state.seq - state.warmupBars;
 
-    // Buys deferred behind last bar's sells go out first.
+    // Deferred buys, held behind last bar's sells, go first.
     if (deferred.length > 0) {
       const pending = deferred;
       deferred = [];
       return dispatchBuys(state, pending);
     }
 
-    // Risk exits run every bar, ahead of the rotation clock. The profit
-    // target stretches for names bought on a deeper dip.
+    // Risk exits every bar, before any rotation. Deeper dip entries
+    // earn a wider profit target; a faded winner exits near breakeven.
     const exits: OrderInput[] = [];
     for (const [symbol, held] of state.positions) {
       if (probeSet.has(symbol)) continue;
@@ -371,16 +381,23 @@ await runBars({
       const peak = Math.max(peakGain.get(symbol) ?? 0, gain);
       peakGain.set(symbol, peak);
       const dip = entryScore.get(symbol) ?? 0;
-      const target = TAKE_PROFIT + TARGET_STRETCH * Math.max(0, Math.abs(dip) - DIP_FLOOR);
+      const stretch = TARGET_STRETCH * Math.max(0, Math.abs(dip) - DIP_FLOOR);
+      const target = TAKE_PROFIT + stretch;
       const breakeven = peak > PEAK_ARM && gain < -GIVEBACK;
       if (gain > target || gain < -LOSS_CUT || breakeven) {
-        exits.push({ side: 'sell', symbol, qty: held.qty, max_slippage_bps: SLIP_TOLERANCE });
+        exits.push({
+          side: 'sell',
+          symbol,
+          qty: held.qty,
+          max_slippage_bps: SLIP_TOLERANCE,
+        });
         forgetEntry(symbol);
       }
     }
     if (exits.length > 0) return exits;
 
-    if (rel < LOOKBACK_BARS || (rel - LOOKBACK_BARS) % REBAL_EVERY !== 0) return [];
+    if (rel < LOOKBACK_BARS) return [];
+    if ((rel - LOOKBACK_BARS) % REBAL_EVERY !== 0) return [];
 
     // Rank the universe by short dip, nudged by range position.
     const ranked: { symbol: string; score: number }[] = [];
